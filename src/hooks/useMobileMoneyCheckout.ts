@@ -2,7 +2,12 @@
 
 import { useEffect, useRef, useState } from "react";
 
-import { formatCountdown, formatMinutesSeconds, remainingMs, serverClockOffsetMs } from "@/lib/clock";
+import {
+  formatCountdown,
+  formatMinutesSeconds,
+  remainingMs,
+  serverClockOffsetMs,
+} from "@/lib/clock";
 import {
   applyCheckoutFailure,
   applyCheckoutSuccess,
@@ -75,6 +80,7 @@ export function useMobileMoneyCheckout({
   const seqRef = useRef(0);
   const settledNotifiedRef = useRef(false);
   const eligibilityKeyRef = useRef<string | null>(null);
+  const countdownActiveRef = useRef<string | null>(null);
 
   viewRef.current = view;
   formRef.current = form;
@@ -123,7 +129,11 @@ export function useMobileMoneyCheckout({
         orderId,
         abortRef.current?.signal,
       );
-      if (!enabledRef.current || response.cancelled || response.status !== "ok") {
+      if (
+        !enabledRef.current ||
+        response.cancelled ||
+        response.status !== "ok"
+      ) {
         return;
       }
       const receivedAt = Date.now();
@@ -221,11 +231,18 @@ export function useMobileMoneyCheckout({
         quoteExpired: record.phase === CheckoutPhases.QUOTE_EXPIRED,
         orderFailed: record.phase === CheckoutPhases.FAILED,
         collectionNotSubmitted: record.collectionNotSubmitted ?? false,
+        detailsRejected: record.detailsRejected ?? false,
+        verifying: record.verifying ?? false,
         userMessage: null,
       };
       if (cancelled) {
         return;
       }
+      setForm({
+        phoneNumber: record.paymentSource.phoneNumber,
+        firstName: record.paymentSource.firstName,
+        lastName: record.paymentSource.lastName,
+      });
       commit(restored);
       seqRef.current = 0;
       const currentPayment = paymentRef.current;
@@ -278,21 +295,30 @@ export function useMobileMoneyCheckout({
       if (expired !== current) {
         commit(expired);
       }
-      if (!current.retryAllowedAt || !current.pollOrderId || current.settled) {
+      const latest = expired === current ? current : expired;
+      if (!latest.retryAllowedAt || !latest.pollOrderId || latest.settled) {
         return;
       }
       const offset = serverClockOffsetMs(
-        current.serverTime,
-        current.clockReceivedAt ?? clientNow,
+        latest.serverTime,
+        latest.clockReceivedAt ?? clientNow,
       );
-      const remaining = remainingMs(current.retryAllowedAt, offset, clientNow);
-      if (
-        remaining <= 0 &&
-        eligibilityKeyRef.current !== current.retryAllowedAt
-      ) {
-        eligibilityKeyRef.current = current.retryAllowedAt;
-        void refreshStatusRef.current();
+      const remaining = remainingMs(latest.retryAllowedAt, offset, clientNow);
+      if (remaining > 0) {
+        countdownActiveRef.current = latest.retryAllowedAt;
+        return;
       }
+      if (eligibilityKeyRef.current === latest.retryAllowedAt) {
+        return;
+      }
+      eligibilityKeyRef.current = latest.retryAllowedAt;
+      const countdownEnded =
+        countdownActiveRef.current === latest.retryAllowedAt;
+      countdownActiveRef.current = null;
+      if (countdownEnded && !latest.retryRefreshPending) {
+        commit({ ...latest, retryRefreshPending: true });
+      }
+      void refreshStatusRef.current();
     };
     const interval = setInterval(tick, 1000);
     return () => clearInterval(interval);
@@ -373,6 +399,25 @@ export function useMobileMoneyCheckout({
       return;
     }
     if (!gateRef.current.tryEnter()) {
+      return;
+    }
+    if (viewRef.current.detailsRejected) {
+      if (!canRequestAnotherPrompt(viewRef.current, Date.now())) {
+        gateRef.current.leave();
+        return;
+      }
+      const corrected = validatePayer(formRef.current);
+      if (!corrected.ok) {
+        setFieldErrors(corrected.errors);
+        gateRef.current.leave();
+        return;
+      }
+      setFieldErrors({});
+      const correctedSubmission = {
+        requestId: createRequestId(),
+        paymentSource: corrected.value,
+      };
+      void execute(correctedSubmission).finally(() => gateRef.current.leave());
       return;
     }
     if (viewRef.current.collectionNotSubmitted) {

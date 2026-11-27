@@ -67,7 +67,11 @@ const submittedView = (details = checkoutDetails()) => {
     requestId: details.requestId || "req-1",
     paymentSource: payer,
   });
-  return applyCheckoutSuccess(started, details, Date.parse("2026-01-01T00:00:00.000Z"));
+  return applyCheckoutSuccess(
+    started,
+    details,
+    Date.parse("2026-01-01T00:00:00.000Z"),
+  );
 };
 
 describe("amounts and payer validation", () => {
@@ -509,7 +513,10 @@ describe("checkout attempts", () => {
     expect(canRequestAnotherPrompt(waiting, now + 5_000)).toBe(false);
 
     const limited = normalizeCheckoutError(
-      { message: "slow down", data: { retryAllowedAt: "2026-01-01T00:00:15.000Z" } },
+      {
+        message: "slow down",
+        data: { retryAllowedAt: "2026-01-01T00:00:15.000Z" },
+      },
       429,
       "10",
     );
@@ -597,6 +604,121 @@ describe("checkout attempts", () => {
     expect(canRequestAnotherPrompt(withOrder, now)).toBe(true);
   });
 
+  it("splits a rejected payer from a temporary or unverified collection", () => {
+    const now = Date.parse("2026-01-01T00:00:00.000Z");
+    const started = beginSubmission(createMobileMoneyView(), {
+      requestId: "req-old",
+      paymentSource: payer,
+    });
+    const rejected = normalizeCheckoutError(
+      {
+        code: "COLLECTION_NOT_SUBMITTED",
+        message:
+          "The payment details were rejected. Check the details before trying again.",
+        data: {
+          paymentLinkOrderId: "plo-rejected",
+          collection: {
+            orderId: "internal-rejected",
+            canRetry: false,
+            retryAllowedAt: "2026-01-01T00:00:20.000Z",
+          },
+        },
+      },
+      422,
+    );
+    expect(rejected.userMessage).toBe(
+      "The payment details were rejected. Check the details before trying again.",
+    );
+    expect(rejected.reuseRequest).toBe(false);
+    expect(rejected.autoRetry).toBe(false);
+    expect(rejected.paymentLinkOrderId).toBe("plo-rejected");
+    expect(rejected.collection?.internalOrderId).toBe("internal-rejected");
+
+    const correction = applyCheckoutFailure(started, rejected, now);
+    expect(correction.detailsRejected).toBe(true);
+    expect(correction.pollOrderId).toBe("plo-rejected");
+    expect(correction.submission?.requestId).toBe("req-old");
+    expect(correction.phase).not.toBe(CheckoutPhases.NEEDS_RETRY);
+    expect(canRequestAnotherPrompt(correction, now)).toBe(false);
+    expect(canRequestAnotherPrompt(correction, now + 20_000)).toBe(false);
+
+    const allowed = applyStatusUpdate(
+      { ...correction, retryRefreshPending: true },
+      {
+        generation: correction.pollGeneration,
+        orderId: "plo-rejected",
+        seq: 1,
+        status: ApiPaymentStatus.PENDING,
+        collection: {
+          canRetry: true,
+          retryAllowedAt: "2026-01-01T00:00:00.000Z",
+          promptStatus: PromptStatuses.FAILED,
+        },
+      },
+      now + 20_000,
+    );
+    expect(allowed.retryRefreshPending).toBe(false);
+    expect(allowed.detailsRejected).toBe(true);
+    expect(canRequestAnotherPrompt(allowed, now + 20_000)).toBe(true);
+
+    const temporary = normalizeCheckoutError(
+      {
+        code: "COLLECTION_NOT_SUBMITTED",
+        message:
+          "The payment details were rejected. Check the details before trying again.",
+        data: { paymentLinkOrderId: "plo-temp" },
+      },
+      502,
+    );
+    expect(temporary.userMessage).toMatch(/attempt was kept/i);
+    expect(temporary.reuseRequest).toBe(true);
+    expect(temporary.autoRetry).toBe(false);
+    const retry = applyCheckoutFailure(started, temporary, now);
+    expect(retry.phase).toBe(CheckoutPhases.NEEDS_RETRY);
+    expect(retry.detailsRejected).toBe(false);
+    expect(retry.pollOrderId).toBe("plo-temp");
+    expect(retry.submission?.requestId).toBe("req-old");
+    expect(canRetryInterruptedSubmission(retry, now)).toBe(true);
+    const stillRetrying = applyStatusUpdate(
+      retry,
+      {
+        generation: retry.pollGeneration,
+        orderId: "plo-temp",
+        seq: 1,
+        status: ApiPaymentStatus.PENDING,
+        collection: { promptStatus: PromptStatuses.FAILED, canRetry: false },
+      },
+      now,
+    );
+    expect(stillRetrying.phase).toBe(CheckoutPhases.NEEDS_RETRY);
+    expect(stillRetrying.submission?.requestId).toBe("req-old");
+
+    const unconfirmed = normalizeCheckoutError(
+      {
+        code: "COLLECTION_UNCONFIRMED",
+        message:
+          "The payment details were rejected. Check the details before trying again.",
+        data: {
+          paymentLinkOrderId: "plo-verify",
+          collection: { orderId: "internal-verify", promptStatus: "UNKNOWN" },
+        },
+      },
+      502,
+    );
+    expect(unconfirmed.userMessage).toBe(
+      "We are still verifying this payment.",
+    );
+    expect(unconfirmed.reuseRequest).toBe(false);
+    expect(unconfirmed.resumePolling).toBe(true);
+    expect(unconfirmed.paymentLinkOrderId).toBe("plo-verify");
+    const verifying = applyCheckoutFailure(started, unconfirmed, now);
+    expect(verifying.verifying).toBe(true);
+    expect(verifying.pollOrderId).toBe("plo-verify");
+    expect(verifying.submission?.requestId).toBe("req-old");
+    expect(canRequestAnotherPrompt(verifying, now)).toBe(false);
+    expect(canRetryInterruptedSubmission(verifying, now)).toBe(false);
+  });
+
   it("uses the server clock when measuring the retry countdown", () => {
     const receivedAt = Date.parse("2026-01-01T00:00:00.000Z");
     const serverTime = new Date(receivedAt + 30_000).toISOString();
@@ -636,7 +758,9 @@ describe("checkout attempts", () => {
     expect(nested.resumePolling).toBe(true);
     expect(nested.paymentLinkOrderId).toBe("plo-accepted");
     expect(nested.collection?.internalOrderId).toBe("internal-order");
-    expect(nested.userMessage).not.toMatch(/fingerprint|plo-accepted|internal-order/i);
+    expect(nested.userMessage).not.toMatch(
+      /fingerprint|plo-accepted|internal-order/i,
+    );
 
     const direct = normalizeCheckoutError(
       {

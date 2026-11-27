@@ -33,6 +33,9 @@ export interface MobileMoneyView {
   orderFailed: boolean;
   canRetry: boolean;
   collectionNotSubmitted: boolean;
+  detailsRejected: boolean;
+  verifying: boolean;
+  retryRefreshPending: boolean;
   retryAllowedAt?: string;
   quoteExpiresAt?: string;
   serverTime?: string;
@@ -60,6 +63,9 @@ export const createMobileMoneyView = (): MobileMoneyView => ({
   orderFailed: false,
   canRetry: false,
   collectionNotSubmitted: false,
+  detailsRejected: false,
+  verifying: false,
+  retryRefreshPending: false,
   userMessage: null,
 });
 
@@ -77,7 +83,10 @@ export const retrySubmission = (
 });
 
 const sameInstant = (view: MobileMoneyView, clientNow: number) => {
-  const offset = serverClockOffsetMs(view.serverTime, view.clockReceivedAt ?? clientNow);
+  const offset = serverClockOffsetMs(
+    view.serverTime,
+    view.clockReceivedAt ?? clientNow,
+  );
   return {
     offset,
     retryRemaining: remainingMs(view.retryAllowedAt, offset, clientNow),
@@ -87,7 +96,10 @@ const sameInstant = (view: MobileMoneyView, clientNow: number) => {
   };
 };
 
-export const quoteIsExpired = (view: MobileMoneyView, clientNow: number): boolean => {
+export const quoteIsExpired = (
+  view: MobileMoneyView,
+  clientNow: number,
+): boolean => {
   if (view.quoteExpired) {
     return true;
   }
@@ -115,6 +127,9 @@ export const canRequestAnotherPrompt = (
     return false;
   }
   if (view.paymentStatus === PromptStatuses.SUCCEEDED) {
+    return false;
+  }
+  if (view.verifying || view.retryRefreshPending) {
     return false;
   }
   if (isBlockingPromptStatus(view.promptStatus)) {
@@ -169,7 +184,8 @@ export const canRetryInterruptedSubmission = (
     view.phase !== CheckoutPhases.NEEDS_RETRY ||
     !view.submission ||
     view.settled ||
-    view.orderFailed
+    view.orderFailed ||
+    view.retryRefreshPending
   ) {
     return false;
   }
@@ -189,7 +205,7 @@ const applyCollection = (
     ...view,
     canRetry: authoritativeRetry
       ? collection.canRetry === true
-      : collection.canRetry ?? view.canRetry,
+      : (collection.canRetry ?? view.canRetry),
     retryAllowedAt: collection.retryAllowedAt ?? view.retryAllowedAt,
     quoteExpiresAt: collection.quoteExpiresAt ?? view.quoteExpiresAt,
     serverTime: collection.serverTime ?? view.serverTime,
@@ -216,6 +232,9 @@ export const beginSubmission = (
   phase: CheckoutPhases.SUBMITTING,
   submission,
   collectionNotSubmitted: false,
+  detailsRejected: false,
+  verifying: false,
+  retryRefreshPending: false,
   userMessage: null,
 });
 
@@ -239,6 +258,9 @@ export const applyCheckoutSuccess = (
     paymentAlreadyReceived: paymentReceived,
     orderFailed: false,
     collectionNotSubmitted: false,
+    detailsRejected: false,
+    verifying: false,
+    retryRefreshPending: false,
     canRetry: details.canRetry ?? false,
     retryAllowedAt: details.retryAllowedAt,
     quoteExpiresAt: details.quoteExpiresAt || details.expiresAt,
@@ -315,6 +337,44 @@ export const applyCheckoutFailure = (
     };
   }
 
+  if (
+    error.code === CheckoutErrorCodes.COLLECTION_NOT_SUBMITTED &&
+    error.httpStatus === 422
+  ) {
+    return {
+      ...withCollection,
+      phase: CheckoutPhases.PENDING,
+      pollOrderId: orderId,
+      pollGeneration: generation,
+      retryAllowedAt,
+      canRetry: error.collection?.canRetry === true,
+      collectionNotSubmitted: true,
+      detailsRejected: true,
+      verifying: false,
+      retryRefreshPending: false,
+      userMessage: error.userMessage,
+    };
+  }
+
+  if (
+    error.code === CheckoutErrorCodes.COLLECTION_NOT_SUBMITTED &&
+    error.httpStatus === 502
+  ) {
+    return {
+      ...withCollection,
+      phase: CheckoutPhases.NEEDS_RETRY,
+      pollOrderId: orderId,
+      pollGeneration: generation,
+      retryAllowedAt,
+      canRetry: false,
+      collectionNotSubmitted: false,
+      detailsRejected: false,
+      verifying: false,
+      retryRefreshPending: false,
+      userMessage: error.userMessage,
+    };
+  }
+
   if (error.code === CheckoutErrorCodes.COLLECTION_NOT_SUBMITTED) {
     return {
       ...withCollection,
@@ -324,11 +384,35 @@ export const applyCheckoutFailure = (
       retryAllowedAt,
       canRetry: error.collection?.canRetry === true,
       collectionNotSubmitted: true,
+      detailsRejected: false,
+      verifying: false,
       userMessage: error.userMessage,
     };
   }
 
-  if (error.httpStatus === 429 || error.code === CheckoutErrorCodes.PROMPT_RETRY_TOO_EARLY) {
+  if (
+    error.code === CheckoutErrorCodes.COLLECTION_UNCONFIRMED &&
+    error.httpStatus === 502
+  ) {
+    return {
+      ...withCollection,
+      phase: CheckoutPhases.PENDING,
+      pollOrderId: orderId,
+      pollGeneration: generation,
+      retryAllowedAt,
+      canRetry: false,
+      collectionNotSubmitted: false,
+      detailsRejected: false,
+      verifying: true,
+      retryRefreshPending: false,
+      userMessage: error.userMessage,
+    };
+  }
+
+  if (
+    error.httpStatus === 429 ||
+    error.code === CheckoutErrorCodes.PROMPT_RETRY_TOO_EARLY
+  ) {
     return {
       ...withCollection,
       phase: orderId ? CheckoutPhases.PENDING : CheckoutPhases.NEEDS_RETRY,
@@ -370,7 +454,9 @@ export const applyCheckoutFailure = (
 
   return {
     ...withCollection,
-    phase: withCollection.pollOrderId ? CheckoutPhases.PENDING : CheckoutPhases.COLLECTING,
+    phase: withCollection.pollOrderId
+      ? CheckoutPhases.PENDING
+      : CheckoutPhases.COLLECTING,
     pollOrderId: orderId,
     pollGeneration: generation,
     retryAllowedAt,
@@ -397,12 +483,19 @@ export const applyStatusUpdate = (
     return view;
   }
 
-  const withCollection = applyCollection(view, event.collection, receivedAt, true);
+  const withCollection = applyCollection(
+    view,
+    event.collection,
+    receivedAt,
+    true,
+  );
   const base: MobileMoneyView = {
     ...withCollection,
     appliedSeq: event.seq,
     pollOrderId: view.pollOrderId,
     collectionNotSubmitted: false,
+    verifying: false,
+    retryRefreshPending: false,
     canRetry: event.collection?.canRetry === true,
   };
 
@@ -413,6 +506,7 @@ export const applyStatusUpdate = (
       phase: CheckoutPhases.SETTLED,
       quoteExpired: false,
       canRetry: false,
+      detailsRejected: false,
       userMessage: null,
     };
   }
@@ -422,7 +516,8 @@ export const applyStatusUpdate = (
       ...base,
       quoteExpired: true,
       phase: CheckoutPhases.QUOTE_EXPIRED,
-      userMessage: "This quote is no longer active. Continue payment to request a new one.",
+      userMessage:
+        "This quote is no longer active. Continue payment to request a new one.",
     };
   }
 
@@ -446,12 +541,15 @@ export const applyStatusUpdate = (
   return {
     ...base,
     paymentAlreadyReceived: paymentReceived || base.paymentAlreadyReceived,
+    detailsRejected: paymentReceived ? false : base.detailsRejected,
     quoteExpired: expired,
     phase: paymentReceived
       ? CheckoutPhases.RECEIVED
       : expired
         ? CheckoutPhases.QUOTE_EXPIRED
-        : CheckoutPhases.PENDING,
+        : view.phase === CheckoutPhases.NEEDS_RETRY
+          ? CheckoutPhases.NEEDS_RETRY
+          : CheckoutPhases.PENDING,
     userMessage: expired
       ? "This quote is no longer active. Continue payment to request a new one."
       : base.userMessage,
@@ -486,7 +584,8 @@ export const markQuoteExpired = (
     ...view,
     quoteExpired: true,
     phase: CheckoutPhases.QUOTE_EXPIRED,
-    userMessage: "This quote is no longer active. Continue payment to request a new one.",
+    userMessage:
+      "This quote is no longer active. Continue payment to request a new one.",
   };
 };
 

@@ -1,4 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CheckoutPage } from "@/components/CheckoutPage";
@@ -57,7 +63,8 @@ const bankPayment = (
       paymentMethods: [PaymentMethods.BANKTRANSFER],
       account,
       BANKTRANSFER: {
-        ngnAccountName: overrides.accountName || "Mava Digital Solutions Limited",
+        ngnAccountName:
+          overrides.accountName || "Mava Digital Solutions Limited",
         ngnBankName: overrides.bankName || "GLOBUS BANK",
         ngnBankAccountNumber: overrides.accountNumber || "1111111111",
         amount: overrides.amount ?? 10000000,
@@ -256,7 +263,10 @@ describe("payment link checkout", () => {
         paymentCurrency: "KES",
         amount: 100000,
         paymentLinkOrderId: "bank-order",
-        paymentMethods: [PaymentMethods.BANKTRANSFER, PaymentMethods.MOBILEMONEY],
+        paymentMethods: [
+          PaymentMethods.BANKTRANSFER,
+          PaymentMethods.MOBILEMONEY,
+        ],
         account,
         BANKTRANSFER: {
           ngnAccountName: "Mava Digital Solutions Limited",
@@ -287,7 +297,9 @@ describe("payment link checkout", () => {
   it("requires both names and sends them with one request when clicked twice", async () => {
     const payment = kesPayment("USDT", "Name validation");
     await renderPayment(payment);
-    fireEvent.click(screen.getByRole("button", { name: "Send payment prompt" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Send payment prompt" }),
+    );
     expect(submitPaymentLinkCheckout).not.toHaveBeenCalled();
     expect(screen.getByText("First name is required.")).toBeTruthy();
     expect(screen.getByText("Last name is required.")).toBeTruthy();
@@ -375,21 +387,292 @@ describe("payment link checkout", () => {
         },
       });
 
-    fireEvent.click(screen.getByRole("button", { name: "Send payment prompt" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Send payment prompt" }),
+    );
     await waitFor(() => {
       expect(submitPaymentLinkCheckout).toHaveBeenCalledTimes(2);
     });
-    fireEvent.click(await screen.findByRole("button", { name: "Retry submission" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Retry submission" }),
+    );
     await waitFor(() => {
       expect(submitPaymentLinkCheckout).toHaveBeenCalledTimes(3);
     });
 
-    const payloads = submitPaymentLinkCheckout.mock.calls.map((call) => call[0]);
+    const payloads = submitPaymentLinkCheckout.mock.calls.map(
+      (call) => call[0],
+    );
     expect(new Set(payloads.map((payload) => payload.requestId)).size).toBe(1);
-    expect(payloads.every((payload) => {
-      return JSON.stringify(payload.paymentSource) === JSON.stringify(payer);
-    })).toBe(true);
+    expect(
+      payloads.every((payload) => {
+        return JSON.stringify(payload.paymentSource) === JSON.stringify(payer);
+      }),
+    ).toBe(true);
     expect(createRequestId).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets the payer correct rejected details and send a new request", async () => {
+    const payment = kesPayment("BTC", "Correct payer details");
+    await renderPayment(payment);
+    fillPayer();
+    const retryAllowedAt = new Date(Date.now() + 60_000).toISOString();
+    let allowCorrection = false;
+    fetchPaymentStatus.mockImplementation(async () => ({
+      status: "ok",
+      data: {
+        status: "PENDING",
+        collection: {
+          canRetry: allowCorrection,
+          retryAllowedAt: allowCorrection
+            ? new Date(Date.now() - 1000).toISOString()
+            : retryAllowedAt,
+          promptStatus: "FAILED",
+        },
+      },
+    }));
+    expect(fetchPaymentStatus).not.toHaveBeenCalled();
+    submitPaymentLinkCheckout.mockResolvedValueOnce({
+      ok: false,
+      error: {
+        httpStatus: 422,
+        code: "COLLECTION_NOT_SUBMITTED",
+        message:
+          "The payment details were rejected. Check the details before trying again.",
+        userMessage:
+          "The payment details were rejected. Check the details before trying again.",
+        network: false,
+        reuseRequest: false,
+        autoRetry: false,
+        resumePolling: true,
+        paymentLinkOrderId: "plo-rejected",
+        collection: {
+          orderId: "internal-rejected",
+          canRetry: false,
+          retryAllowedAt,
+          promptStatus: "FAILED",
+        },
+      },
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Send payment prompt" }),
+    );
+    expect(
+      await screen.findByText(
+        "The payment details were rejected. Check the details before trying again.",
+      ),
+    ).toBeTruthy();
+    const phone = screen.getByLabelText("Phone number");
+    expect(phone).toHaveProperty("value", "0712345678");
+    expect(screen.getByLabelText("First name")).toHaveProperty("value", "Jane");
+    expect(screen.getByLabelText("Last name")).toHaveProperty("value", "Doe");
+    expect(phone).toHaveProperty("disabled", false);
+    expect(screen.getByLabelText("First name")).toHaveProperty(
+      "disabled",
+      false,
+    );
+    expect(screen.getByLabelText("Last name")).toHaveProperty(
+      "disabled",
+      false,
+    );
+    expect(
+      screen.getByRole("button", { name: /Send payment prompt/ }),
+    ).toHaveProperty("disabled", true);
+    fireEvent.change(phone, { target: { value: "0112345678" } });
+    allowCorrection = true;
+
+    await waitFor(
+      () => {
+        expect(
+          screen.getByRole("button", { name: "Send payment prompt" }),
+        ).toHaveProperty("disabled", false);
+      },
+      { timeout: 7000 },
+    );
+    submitPaymentLinkCheckout.mockResolvedValueOnce({
+      ok: true,
+      details: {
+        paymentLinkOrderId: "plo-corrected",
+        sourceCurrency: "KES",
+        payableMinor: 100000,
+        payableMajor: 1000,
+        targetMinor: 100000,
+        targetMajor: 0.001,
+        requestId: "00000000-0000-4000-8000-000000000002",
+        promptStatus: "SENT",
+        paymentStatus: "PENDING",
+        canRetry: false,
+        quoteExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        serverTime: new Date().toISOString(),
+      },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Send payment prompt" }),
+    );
+    await waitFor(() => {
+      expect(submitPaymentLinkCheckout).toHaveBeenCalledTimes(2);
+    });
+
+    const [firstCall, secondCall] = submitPaymentLinkCheckout.mock.calls;
+    expect(firstCall[0].requestId).toBe("00000000-0000-4000-8000-000000000001");
+    expect(firstCall[0].paymentSource).toEqual(payer);
+    expect(secondCall[0].requestId).toBe(
+      "00000000-0000-4000-8000-000000000002",
+    );
+    expect(secondCall[0].paymentSource).toEqual({
+      phoneNumber: "+254112345678",
+      firstName: "Jane",
+      lastName: "Doe",
+    });
+    expect(createRequestId).toHaveBeenCalledTimes(2);
+    expect(fetchPaymentStatus).toHaveBeenCalledWith(
+      "plo-rejected",
+      expect.any(AbortSignal),
+    );
+    expect(fetchPaymentStatus).not.toHaveBeenCalledWith(
+      "internal-rejected",
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("retries a temporary 502 collection with the original request", async () => {
+    const payment = kesPayment("USDT", "Temporary collection");
+    await renderPayment(payment);
+    fillPayer();
+    submitPaymentLinkCheckout.mockResolvedValueOnce({
+      ok: false,
+      error: {
+        httpStatus: 502,
+        code: "COLLECTION_NOT_SUBMITTED",
+        message:
+          "The payment details were rejected. Check the details before trying again.",
+        userMessage:
+          "Something went wrong for a moment. Your attempt was kept. Retry the submission.",
+        network: false,
+        reuseRequest: true,
+        autoRetry: false,
+        resumePolling: false,
+        paymentLinkOrderId: "plo-temp",
+        collection: { orderId: "internal-temp" },
+      },
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Send payment prompt" }),
+    );
+    expect(await screen.findByText(/attempt was kept/i)).toBeTruthy();
+    expect(screen.queryByText(/payment details were rejected/i)).toBeNull();
+    expect(screen.getByLabelText("Phone number")).toHaveProperty(
+      "value",
+      "0712345678",
+    );
+    expect(screen.getByLabelText("Phone number")).toHaveProperty(
+      "disabled",
+      true,
+    );
+    const retry = await screen.findByRole("button", {
+      name: "Retry submission",
+    });
+    expect(retry).toHaveProperty("disabled", false);
+    submitPaymentLinkCheckout.mockResolvedValueOnce({
+      ok: true,
+      details: {
+        paymentLinkOrderId: "plo-temp",
+        sourceCurrency: "KES",
+        payableMinor: 100000,
+        payableMajor: 1000,
+        targetMinor: 7000,
+        targetMajor: 70,
+        requestId: "00000000-0000-4000-8000-000000000001",
+        promptStatus: "SENT",
+        paymentStatus: "PENDING",
+        canRetry: false,
+        serverTime: new Date().toISOString(),
+      },
+    });
+    fireEvent.click(retry);
+    await waitFor(() => {
+      expect(submitPaymentLinkCheckout).toHaveBeenCalledTimes(2);
+    });
+    expect(
+      submitPaymentLinkCheckout.mock.calls.map((call) => call[0].requestId),
+    ).toEqual([
+      "00000000-0000-4000-8000-000000000001",
+      "00000000-0000-4000-8000-000000000001",
+    ]);
+    expect(submitPaymentLinkCheckout.mock.calls[1][0].paymentSource).toEqual(
+      payer,
+    );
+    expect(createRequestId).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(fetchPaymentStatus).toHaveBeenCalledWith(
+        "plo-temp",
+        expect.any(AbortSignal),
+      );
+    });
+    expect(fetchPaymentStatus).not.toHaveBeenCalledWith(
+      "internal-temp",
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("shows a verification state and polls the payment-link order when collection is unconfirmed", async () => {
+    const payment = kesPayment("BTC", "Verify collection");
+    await renderPayment(payment);
+    fillPayer();
+    let resolveStatus: (value: unknown) => void = () => undefined;
+    fetchPaymentStatus.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStatus = resolve;
+        }),
+    );
+    submitPaymentLinkCheckout.mockResolvedValueOnce({
+      ok: false,
+      error: {
+        httpStatus: 502,
+        code: "COLLECTION_UNCONFIRMED",
+        userMessage: "We are still verifying this payment.",
+        message: "upstream",
+        network: false,
+        reuseRequest: false,
+        autoRetry: false,
+        resumePolling: true,
+        paymentLinkOrderId: "plo-verify",
+        collection: { orderId: "internal-verify", promptStatus: "UNKNOWN" },
+      },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Send payment prompt" }),
+    );
+    expect(
+      await screen.findByText("We are still verifying this payment."),
+    ).toBeTruthy();
+    expect(screen.queryByLabelText("Phone number")).toBeNull();
+    expect(screen.queryByText(/payment details were rejected/i)).toBeNull();
+    await waitFor(() => {
+      expect(fetchPaymentStatus).toHaveBeenCalledWith(
+        "plo-verify",
+        expect.any(AbortSignal),
+      );
+    });
+    expect(fetchPaymentStatus).not.toHaveBeenCalledWith(
+      "internal-verify",
+      expect.any(AbortSignal),
+    );
+    expect(submitPaymentLinkCheckout).toHaveBeenCalledTimes(1);
+    expect(createRequestId).toHaveBeenCalledTimes(1);
+    resolveStatus({
+      status: "ok",
+      data: { status: "SETTLED" },
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByText("We are still verifying this payment."),
+      ).toBeNull();
+    });
+    expect(submitPaymentLinkCheckout).toHaveBeenCalledTimes(1);
   });
 
   it("creates a new prompt id only after another prompt is allowed", async () => {
@@ -427,9 +710,15 @@ describe("payment link checkout", () => {
         }),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Send payment prompt" }));
-    expect(await screen.findByRole("button", { name: /Resend Prompt 0:0[45]/ })).toBeTruthy();
-    const blocked = await screen.findByRole("button", { name: /Resend Prompt/ });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Send payment prompt" }),
+    );
+    expect(
+      await screen.findByRole("button", { name: /Resend Prompt 0:0[45]/ }),
+    ).toBeTruthy();
+    const blocked = await screen.findByRole("button", {
+      name: /Resend Prompt/,
+    });
     expect(blocked).toHaveProperty("disabled", true);
     fireEvent.click(blocked);
     expect(createRequestId).toHaveBeenCalledTimes(1);
@@ -449,7 +738,9 @@ describe("payment link checkout", () => {
       },
     });
 
-    const allowed = await screen.findByRole("button", { name: "Resend Prompt" });
+    const allowed = await screen.findByRole("button", {
+      name: "Resend Prompt",
+    });
     await waitFor(() => {
       expect(allowed).toHaveProperty("disabled", false);
     });
@@ -508,7 +799,9 @@ describe("payment link checkout", () => {
         serverTime: new Date().toISOString(),
       },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Send payment prompt" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Send payment prompt" }),
+    );
     expect(await screen.findByText(/prompt window elapsed/i)).toBeTruthy();
     expect(screen.queryByText(/no longer active/i)).toBeNull();
   });
@@ -534,7 +827,9 @@ describe("payment link checkout", () => {
         serverTime: new Date().toISOString(),
       },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Send payment prompt" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Send payment prompt" }),
+    );
 
     expect(
       await screen.findByText(
@@ -580,7 +875,9 @@ describe("payment link checkout", () => {
         },
       },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Send payment prompt" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Send payment prompt" }),
+    );
     const button = await screen.findByRole("button", { name: /Resend Prompt/ });
     await waitFor(() => {
       expect(button).toHaveProperty("disabled", true);
@@ -632,7 +929,9 @@ describe("payment link checkout", () => {
         serverTime,
       },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Send payment prompt" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Send payment prompt" }),
+    );
     const continuePayment = await screen.findByRole("button", {
       name: "Continue payment",
     });
@@ -692,7 +991,9 @@ describe("payment link checkout", () => {
       targetAmount: 9000,
     });
     refreshPayment.mockResolvedValue({ status: "ok", data: refreshed });
-    fireEvent.click(await screen.findByRole("button", { name: "Refresh Payment" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Refresh Payment" }),
+    );
 
     expect(await screen.findByText("NEW BANK")).toBeTruthy();
     expect(document.body.textContent).toContain("3333333333");
@@ -733,10 +1034,14 @@ describe("payment link checkout", () => {
       status: "ok",
       data: { status: "SETTLED" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Send payment prompt" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Send payment prompt" }),
+    );
     expect(await screen.findByText(/confirming your payment/i)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Resend Prompt/ })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Send payment prompt" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Send payment prompt" }),
+    ).toBeNull();
   });
 
   it("continues to payment confirmation after the prompt is approved", async () => {
@@ -765,7 +1070,9 @@ describe("payment link checkout", () => {
       data: { status: "PENDING" },
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Send payment prompt" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Send payment prompt" }),
+    );
     expect(await screen.findByText(/transaction amount only/i)).toBeTruthy();
     const proceed = await screen.findByRole("button", { name: "I have Paid" });
     fireEvent.click(proceed);
