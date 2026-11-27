@@ -13,6 +13,8 @@ export interface PendingCheckoutRecord {
   internalOrderId?: string;
   canRetry?: boolean;
   collectionNotSubmitted?: boolean;
+  detailsRejected?: boolean;
+  verifying?: boolean;
   retryAllowedAt?: string;
   quoteExpiresAt?: string;
   serverTime?: string;
@@ -28,7 +30,9 @@ export interface PendingCheckoutRecord {
 type PendingStore = Record<string, PendingCheckoutRecord>;
 
 const readStore = async (): Promise<PendingStore> => {
-  const stored = await storage.getItem<PendingStore>(storageKeys.pendingCheckout);
+  const stored = await storage.getItem<PendingStore>(
+    storageKeys.pendingCheckout,
+  );
   return stored || {};
 };
 
@@ -47,7 +51,9 @@ export const writePendingCheckout = async (
   await storage.setItem(storageKeys.pendingCheckout, stored);
 };
 
-export const clearPendingCheckout = async (paymentLinkId: string): Promise<void> => {
+export const clearPendingCheckout = async (
+  paymentLinkId: string,
+): Promise<void> => {
   const stored = await readStore();
   delete stored[paymentLinkId];
   await storage.setItem(storageKeys.pendingCheckout, stored);
@@ -57,7 +63,10 @@ export const pendingFromView = (
   paymentLinkId: string,
   view: MobileMoneyView,
 ): PendingCheckoutRecord | null => {
-  if (!view.submission?.requestId || !view.submission.paymentSource.phoneNumber) {
+  if (
+    !view.submission?.requestId ||
+    !view.submission.paymentSource.phoneNumber
+  ) {
     return null;
   }
   return {
@@ -74,6 +83,8 @@ export const pendingFromView = (
     internalOrderId: view.internalOrderId,
     canRetry: view.canRetry,
     collectionNotSubmitted: view.collectionNotSubmitted,
+    detailsRejected: view.detailsRejected,
+    verifying: view.verifying,
     retryAllowedAt: view.retryAllowedAt,
     quoteExpiresAt: view.quoteExpiresAt,
     serverTime: view.serverTime,
@@ -103,7 +114,13 @@ export const viewPhaseFromPending = (
   if (record.phase === CheckoutPhases.QUOTE_EXPIRED) {
     return CheckoutPhases.QUOTE_EXPIRED;
   }
-  if (record.collectionNotSubmitted && !record.paymentLinkOrderId) {
+  if (record.phase === CheckoutPhases.NEEDS_RETRY) {
+    return CheckoutPhases.NEEDS_RETRY;
+  }
+  if (
+    record.detailsRejected ||
+    (record.collectionNotSubmitted && !record.paymentLinkOrderId)
+  ) {
     return CheckoutPhases.PENDING;
   }
   if (record.paymentLinkOrderId) {

@@ -17,8 +17,10 @@ import {
   lockContentionMessage,
   networkFailureMessage,
   rateLimitMessage,
+  rejectedDetailsMessage,
   temporaryFailureMessage,
   userMessageForCheckoutError,
+  verificationMessage,
 } from "./payment-errors";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => {
@@ -82,7 +84,9 @@ export const normalizeCollection = (
   };
 };
 
-export const extractPaymentLinkOrderId = (value: unknown): string | undefined => {
+export const extractPaymentLinkOrderId = (
+  value: unknown,
+): string | undefined => {
   const record = asRecord(value);
   if (!record) {
     return undefined;
@@ -94,7 +98,9 @@ export const extractPaymentLinkOrderId = (value: unknown): string | undefined =>
   }
 
   const details = asRecord(record.paymentLinkDetails);
-  const fromDetails = details ? asString(details.paymentLinkOrderId) : undefined;
+  const fromDetails = details
+    ? asString(details.paymentLinkOrderId)
+    : undefined;
   if (fromDetails) {
     return fromDetails;
   }
@@ -103,7 +109,9 @@ export const extractPaymentLinkOrderId = (value: unknown): string | undefined =>
   return collection?.paymentLinkOrderId;
 };
 
-const readCode = (record: Record<string, unknown> | null): string | undefined => {
+const readCode = (
+  record: Record<string, unknown> | null,
+): string | undefined => {
   if (!record) {
     return undefined;
   }
@@ -197,7 +205,7 @@ export const normalizeCheckoutError = (
   network = false,
 ): NormalizedCheckoutError => {
   const record = asRecord(body);
-  const data = record ? record.data ?? record : undefined;
+  const data = record ? (record.data ?? record) : undefined;
   const code = readCode(record);
   const message = asString(record?.message) || asString(record?.error);
   const collection = normalizeCollection(data) || normalizeCollection(record);
@@ -208,12 +216,51 @@ export const normalizeCheckoutError = (
   );
   const codedMessage = userMessageForCheckoutError(code, message);
   let userMessage = network ? networkFailureMessage() : codedMessage;
-  if (!network && !code && httpStatus === 409) {
+  if (
+    !network &&
+    code === CheckoutErrorCodes.COLLECTION_NOT_SUBMITTED &&
+    httpStatus === 422
+  ) {
+    userMessage = rejectedDetailsMessage(message);
+  } else if (
+    !network &&
+    code === CheckoutErrorCodes.COLLECTION_NOT_SUBMITTED &&
+    httpStatus === 502
+  ) {
+    userMessage = temporaryFailureMessage();
+  } else if (
+    !network &&
+    code === CheckoutErrorCodes.COLLECTION_UNCONFIRMED &&
+    httpStatus === 502
+  ) {
+    userMessage = verificationMessage();
+  } else if (!network && !code && httpStatus === 409) {
     userMessage = lockContentionMessage();
   } else if (!network && !code && httpStatus === 429) {
     userMessage = rateLimitMessage();
-  } else if (!network && !code && httpStatus !== undefined && httpStatus >= 500) {
+  } else if (
+    !network &&
+    !code &&
+    httpStatus !== undefined &&
+    httpStatus >= 500
+  ) {
     userMessage = temporaryFailureMessage();
+  }
+
+  const rejectedDetails =
+    code === CheckoutErrorCodes.COLLECTION_NOT_SUBMITTED && httpStatus === 422;
+  const temporaryCollection =
+    code === CheckoutErrorCodes.COLLECTION_NOT_SUBMITTED && httpStatus === 502;
+  const verifyingCollection =
+    code === CheckoutErrorCodes.COLLECTION_UNCONFIRMED && httpStatus === 502;
+  let reuseRequest = shouldReuseRequest(code, httpStatus, network);
+  let autoRetry = shouldAutoRetry(code, httpStatus, network);
+  if (temporaryCollection) {
+    reuseRequest = true;
+    autoRetry = false;
+  } else if (rejectedDetails || verifyingCollection) {
+    reuseRequest = false;
+    autoRetry = false;
   }
 
   return {
@@ -225,8 +272,8 @@ export const normalizeCheckoutError = (
     paymentLinkOrderId,
     collection,
     network,
-    reuseRequest: shouldReuseRequest(code, httpStatus, network),
-    autoRetry: shouldAutoRetry(code, httpStatus, network),
+    reuseRequest,
+    autoRetry,
     resumePolling: shouldResumePolling(code, paymentLinkOrderId),
   };
 };
@@ -297,7 +344,9 @@ export const normalizeCheckoutSuccess = (
   };
 };
 
-export const normalizeStatusPayload = (body: unknown): PaymentStatusData | null => {
+export const normalizeStatusPayload = (
+  body: unknown,
+): PaymentStatusData | null => {
   const root = asRecord(body);
   if (!root) {
     return null;
@@ -316,7 +365,8 @@ export const normalizeStatusPayload = (body: unknown): PaymentStatusData | null 
 
   return {
     status: status as ApiPaymentStatusType,
-    collection: normalizeCollection(data.collection) || normalizeCollection(data),
+    collection:
+      normalizeCollection(data.collection) || normalizeCollection(data),
   };
 };
 

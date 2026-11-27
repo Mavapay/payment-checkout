@@ -6,6 +6,20 @@ const UUID_PATTERN =
 const INTERNAL_DETAIL_PATTERN =
   /fingerprint|reconcil|settlement marker|internal order|quote id|attempt id/i;
 
+const readableMessage = (message: string | undefined): string | undefined => {
+  if (!message) {
+    return undefined;
+  }
+  const sanitized = message
+    .replace(UUID_PATTERN, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!sanitized || INTERNAL_DETAIL_PATTERN.test(sanitized)) {
+    return undefined;
+  }
+  return sanitized;
+};
+
 export const userMessageForCheckoutError = (
   code: string | undefined,
   message: string | undefined,
@@ -29,15 +43,14 @@ export const userMessageForCheckoutError = (
       break;
   }
 
-  if (!message) {
-    return "Something went wrong. Please try again.";
-  }
+  return readableMessage(message) || "Something went wrong. Please try again.";
+};
 
-  const sanitized = message.replace(UUID_PATTERN, "").replace(/\s+/g, " ").trim();
-  if (!sanitized || INTERNAL_DETAIL_PATTERN.test(sanitized)) {
-    return "Something went wrong. Please try again.";
-  }
-  return sanitized;
+export const rejectedDetailsMessage = (message: string | undefined): string => {
+  return (
+    readableMessage(message) ||
+    "The payment details were rejected. Check the details before trying again."
+  );
 };
 
 export const networkFailureMessage = (): string => {
@@ -54,4 +67,8 @@ export const lockContentionMessage = (): string => {
 
 export const rateLimitMessage = (): string => {
   return "Please wait before requesting another prompt.";
+};
+
+export const verificationMessage = (): string => {
+  return "We are still verifying this payment.";
 };

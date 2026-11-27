@@ -49,33 +49,43 @@ export function MobileMoneyCheckout({
     view.targetMajor !== undefined
       ? formatMajorAmount(view.targetMajor, payment.settlementCurrency)
       : null;
-  const showInstructions = Boolean(view.pollOrderId) || view.phase === CheckoutPhases.RECEIVED;
+  const correctingDetails = view.detailsRejected && !view.settled;
+  const showVerification = view.verifying && !correctingDetails;
+  const showInstructions =
+    !correctingDetails &&
+    !showVerification &&
+    view.phase !== CheckoutPhases.NEEDS_RETRY &&
+    (Boolean(view.pollOrderId) || view.phase === CheckoutPhases.RECEIVED);
   const inputsDisabled =
     checkout.isSubmitting ||
-    view.phase === CheckoutPhases.RECEIVED ||
-    view.phase === CheckoutPhases.FAILED ||
-    view.settled ||
-    Boolean(view.pollOrderId);
+    view.phase === CheckoutPhases.NEEDS_RETRY ||
+    (!correctingDetails &&
+      (view.phase === CheckoutPhases.RECEIVED ||
+        view.phase === CheckoutPhases.FAILED ||
+        view.settled ||
+        Boolean(view.pollOrderId)));
   const promptTimedOut = view.promptStatus === PromptStatuses.TIMED_OUT;
   const canProceed =
     showInstructions && view.phase !== CheckoutPhases.FAILED && !view.settled;
   const sameRequestWaiting =
     view.phase === CheckoutPhases.NEEDS_RETRY && !checkout.canRetrySubmission;
+  const waitingToSend =
+    checkout.retryCountdownLabel && !checkout.canRequestAnother
+      ? ` ${checkout.retryCountdownLabel}`
+      : "";
   const sendLabel = checkout.isSubmitting
     ? "Sending..."
-    : view.collectionNotSubmitted
-      ? `Resend Prompt${
-          checkout.retryCountdownLabel && !checkout.canRequestAnother
+    : view.phase === CheckoutPhases.NEEDS_RETRY
+      ? `Retry submission${
+          sameRequestWaiting && checkout.retryCountdownLabel
             ? ` ${checkout.retryCountdownLabel}`
             : ""
         }`
-      : view.phase === CheckoutPhases.NEEDS_RETRY
-        ? `Retry submission${
-            sameRequestWaiting && checkout.retryCountdownLabel
-              ? ` ${checkout.retryCountdownLabel}`
-              : ""
-          }`
-        : "Send payment prompt";
+      : correctingDetails
+        ? `Send payment prompt${waitingToSend}`
+        : view.collectionNotSubmitted
+          ? `Resend Prompt${waitingToSend}`
+          : "Send payment prompt";
 
   const handleProceed = async () => {
     if (!view.pollOrderId || isConfirming || checkout.isSubmitting) return;
@@ -110,7 +120,7 @@ export function MobileMoneyCheckout({
         </div>
 
         <div className="space-y-4 px-6 pb-6">
-          {!showInstructions && (
+          {!showInstructions && !showVerification && (
             <p className="text-sm text-grey-text-primary text-center">
               {linkAmount
                 ? `This link is set for ${linkAmount}. The amount to pay is confirmed when you send the prompt.`
@@ -136,7 +146,11 @@ export function MobileMoneyCheckout({
             </div>
           )}
 
-          {!showInstructions && (
+          {showVerification && (
+            <p className="text-sm text-black-text text-center">{view.userMessage}</p>
+          )}
+
+          {!showInstructions && !showVerification && (
             <form
               className="space-y-3"
               onSubmit={(event) => {
@@ -191,7 +205,8 @@ export function MobileMoneyCheckout({
                 type="submit"
                 disabled={
                   checkout.isSubmitting ||
-                  (view.collectionNotSubmitted && !checkout.canRequestAnother) ||
+                  ((correctingDetails || view.collectionNotSubmitted) &&
+                    !checkout.canRequestAnother) ||
                   sameRequestWaiting
                 }
                 className={greenButtonClassName}
@@ -201,7 +216,7 @@ export function MobileMoneyCheckout({
             </form>
           )}
 
-          {checkout.view.userMessage && (
+          {!showVerification && checkout.view.userMessage && (
             <p className="text-sm text-red-primary-text">{checkout.view.userMessage}</p>
           )}
         </div>
